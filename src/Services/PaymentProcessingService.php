@@ -9,8 +9,10 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Shopper\Core\Actions\CompleteOrderIfFulfilledAction;
 use Shopper\Core\Actions\ReleaseCampaignBudget;
+use Shopper\Core\Enum\OrderRefundStatus;
 use Shopper\Core\Enum\OrderStatus;
 use Shopper\Core\Enum\PaymentStatus;
+use Shopper\Core\Enum\ShippingStatus;
 use Shopper\Core\Events\Orders\OrderCancelled;
 use Shopper\Core\Models\Contracts\Order;
 use Shopper\Core\Models\PaymentMethod;
@@ -18,6 +20,7 @@ use Shopper\Core\Models\Zone;
 use Shopper\Payment\Contracts\PaymentDriver;
 use Shopper\Payment\DataTransferObjects\PaymentResult;
 use Shopper\Payment\DataTransferObjects\WebhookResult;
+use Shopper\Payment\Enum\RefundReason;
 use Shopper\Payment\Enum\TransactionStatus;
 use Shopper\Payment\Enum\TransactionType;
 use Shopper\Payment\Enum\WebhookAction;
@@ -151,7 +154,7 @@ final class PaymentProcessingService
     /**
      * Refund a captured payment.
      */
-    public function refund(Order $order, string $reference, int $amount, ?string $reason = null, ?string $idempotencyKey = null): PaymentResult
+    public function refund(Order $order, string $reference, int $amount, ?RefundReason $reason = null, ?string $idempotencyKey = null): PaymentResult
     {
         $idempotencyKey ??= Str::uuid()->toString();
 
@@ -174,7 +177,7 @@ final class PaymentProcessingService
             $paymentMethod = $order->paymentMethod;
             $driver = $this->resolveDriver($paymentMethod);
 
-            $result = $driver->refundPayment($reference, $amount, $reason, [
+            $result = $driver->refundPayment($reference, $amount, $reason?->value, [
                 'idempotency_key' => $idempotencyKey,
             ]);
 
@@ -185,7 +188,10 @@ final class PaymentProcessingService
                 $refund->update([
                     'user_id' => $refund->user_id ?? auth()->id(),
                     'idempotency_key' => $refund->idempotency_key ?? $idempotencyKey,
+                    'metadata' => $refund->metadata ?? $this->refundMetadata($reason),
                 ]);
+
+                $this->syncOrderRefund($order, $refund);
 
                 return $this->refundResult($refund);
             }
@@ -202,6 +208,7 @@ final class PaymentProcessingService
                 actorId: auth()->id(),
                 status: $pending ? TransactionStatus::Pending : null,
                 idempotencyKey: $idempotencyKey,
+                metadata: $this->refundMetadata($reason),
             );
 
             if ($pending) {
@@ -288,15 +295,34 @@ final class PaymentProcessingService
     }
 
     /**
-     * Get the latest successful reference for an order.
+     * Get the reference of the latest successful payment operation on an order.
+     * Refunds carry the provider's refund id, never the payment's.
      */
     public function getLatestReference(Order $order): ?string
     {
         return PaymentTransaction::query()
             ->where('order_id', $order->id)
+            ->whereNot('type', TransactionType::Refund)
             ->successful()
             ->latest()
+            ->latest('id')
             ->value('reference');
+    }
+
+    public function refundableAmount(Order $order): int
+    {
+        return $this->capturedTotal($order) - $this->refundedTotal($order) - $this->pendingRefundTotal($order);
+    }
+
+    public function capturedTotal(Order $order): int
+    {
+        $captured = (int) PaymentTransaction::query()
+            ->where('order_id', $order->getKey())
+            ->where('type', TransactionType::Capture)
+            ->where('status', TransactionStatus::Success)
+            ->sum('amount');
+
+        return $captured ?: $order->price_amount;
     }
 
     /**
@@ -363,22 +389,11 @@ final class PaymentProcessingService
             throw PaymentException::refundNotAllowed($order->payment_status->value);
         }
 
-        $refundable = $this->capturedTotal($order) - $this->refundedTotal($order) - $this->pendingRefundTotal($order);
+        $refundable = $this->refundableAmount($order);
 
         if ($amount > $refundable) {
             throw PaymentException::refundExceedsRefundable($amount, $refundable);
         }
-    }
-
-    private function capturedTotal(Order $order): int
-    {
-        $captured = (int) PaymentTransaction::query()
-            ->where('order_id', $order->getKey())
-            ->where('type', TransactionType::Capture)
-            ->where('status', TransactionStatus::Success)
-            ->sum('amount');
-
-        return $captured ?: $order->price_amount;
     }
 
     private function refundedTotal(Order $order): int
@@ -397,6 +412,14 @@ final class PaymentProcessingService
             ->where('type', TransactionType::Refund)
             ->where('status', TransactionStatus::Pending)
             ->sum('amount');
+    }
+
+    /**
+     * @return array{reason: string}|null
+     */
+    private function refundMetadata(?RefundReason $reason): ?array
+    {
+        return $reason instanceof RefundReason ? ['reason' => $reason->value] : null;
     }
 
     private function findRefund(Order $order, string $refundId): ?PaymentTransaction
@@ -472,8 +495,9 @@ final class PaymentProcessingService
         ?int $actorId = null,
         ?TransactionStatus $status = null,
         ?string $idempotencyKey = null,
+        ?array $metadata = null,
     ): void {
-        PaymentTransaction::query()->create([
+        $transaction = PaymentTransaction::query()->create([
             'order_id' => $order->id,
             'payment_method_id' => $paymentMethod->id,
             'user_id' => $actorId,
@@ -486,7 +510,38 @@ final class PaymentProcessingService
             'idempotency_key' => $idempotencyKey,
             'data' => $result->data ?: null,
             'notes' => $result->message,
+            'metadata' => $metadata,
         ]);
+
+        if ($type === TransactionType::Refund) {
+            $this->syncOrderRefund($order, $transaction);
+        }
+    }
+
+    private function syncOrderRefund(Order $order, PaymentTransaction $refund): void
+    {
+        $attributes = [
+            'status' => match ($refund->status) {
+                TransactionStatus::Pending => OrderRefundStatus::Pending,
+                TransactionStatus::Success => OrderRefundStatus::Refunded,
+                TransactionStatus::Failed => OrderRefundStatus::Rejected,
+            },
+            'reason' => $refund->metadata['reason'] ?? null,
+        ];
+
+        if ($refund->orderRefund !== null) {
+            $refund->orderRefund->update($attributes);
+
+            return;
+        }
+
+        $orderRefund = $order->refunds()->create([
+            ...$attributes,
+            'amount' => $refund->amount,
+            'currency' => $refund->currency_code,
+        ]);
+
+        $refund->update(['order_refund_id' => $orderRefund->getKey()]);
     }
 
     /**
@@ -542,6 +597,8 @@ final class PaymentProcessingService
         } elseif ($refund->status === TransactionStatus::Pending) {
             $refund->update(['status' => TransactionStatus::Success]);
 
+            $this->syncOrderRefund($order, $refund);
+
             $this->syncPaymentStatus($order, TransactionType::Refund, $result->toPaymentResult());
         }
 
@@ -568,6 +625,8 @@ final class PaymentProcessingService
 
         if ($refund instanceof PaymentTransaction) {
             $refund->update(['status' => TransactionStatus::Failed, 'notes' => $paymentResult->message]);
+
+            $this->syncOrderRefund($order, $refund);
         } else {
             $this->recordTransaction(
                 order: $order,
@@ -605,7 +664,20 @@ final class PaymentProcessingService
     private function processWebhookCancellation(Order $order, string $driver, WebhookResult $result): void
     {
         $this->recordWebhookOutcome($order, $driver, TransactionType::Cancel, $result);
-        $this->cancelOrder($order);
+
+        if ($order->isShippingPending()) {
+            $this->cancelOrder($order);
+
+            return;
+        }
+
+        if ($order->wasChanged('payment_status')
+            && $order->isNotCancelled()
+            && ! $order->isArchived()
+            && $order->shipping_status !== ShippingStatus::Returned
+        ) {
+            event(new PaymentFailed($order, TransactionType::Cancel));
+        }
     }
 
     /**
