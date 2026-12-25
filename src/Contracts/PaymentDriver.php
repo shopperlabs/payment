@@ -7,6 +7,7 @@ namespace Shopper\Payment\Contracts;
 use Shopper\Payment\DataTransferObjects\PaymentResult;
 use Shopper\Payment\DataTransferObjects\WebhookResult;
 use Shopper\Payment\Enum\PaymentMode;
+use Shopper\Payment\Exceptions\PaymentException;
 
 interface PaymentDriver
 {
@@ -48,7 +49,8 @@ interface PaymentDriver
     public function authorizePayment(string $reference, array $data = []): PaymentResult;
 
     /**
-     * Capture an authorized payment (full or partial).
+     * The result amount is the cumulative received amount under this payment
+     * reference, in minor units, so settlement can reconcile repeated snapshots.
      */
     public function capturePayment(string $reference, ?int $amount = null): PaymentResult;
 
@@ -74,6 +76,8 @@ interface PaymentDriver
      *
      * @param  array<string, mixed>  $payload
      * @param  array<string, mixed>  $headers
+     *
+     * @throws PaymentException If the webhook payload or signature is refused.
      */
     public function handleWebhook(array $payload, array $headers = []): WebhookResult;
 }
